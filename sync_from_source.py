@@ -69,7 +69,7 @@ SOURCE_ROOT: Path = Path()
 PROJECT_ROOT: Path = Path()
 APP_CONFIG: dict = {}
 CHECK_QUALITY: bool = False
-ASSET_VERSION = '20260519-time-search1'
+ASSET_VERSION = '20261227e'
 IGNORED_SOURCE_PARTS = {'html', 'legacy-html', 'attachments', 'inbox', '__pycache__'}
 
 MEMBER_META = {
@@ -98,7 +98,7 @@ DOMAIN_META = {
 
 
 def render_language_switch() -> str:
-    return '''    <div class="language-switch" data-i18n-root aria-label="Language switcher">
+    return '''    <div class="language-switch" data-i18n-root role="group" aria-label="Language switcher">
         <button class="language-option is-active" type="button" data-lang-option="zh" aria-pressed="true">中</button>
         <button class="language-option" type="button" data-lang-option="en" aria-pressed="false">EN</button>
     </div>
@@ -314,12 +314,32 @@ def detect_kind(file_name: str) -> str:
 
 
 def classify_session_type(file_name: str, content: str, kind: str) -> tuple[str, str]:
-    text = f'{file_name}\n{content}'
-    if kind == 'discussion' or any(keyword in text for keyword in ('周会', '每周交流', '团队讨论', '深度讨论')):
+    # A paper or a member's note can mention a meeting without being one.
+    if file_name == '日会记录.md':
+        return 'daily', '日会记录'
+    if kind == 'discussion':
         return 'weekly', '周会讨论'
-    if kind == 'upgrade' or any(keyword in text for keyword in ('评审', '升级迭代', '评审把控', '最终评审')):
+    if kind == 'upgrade':
         return 'review', '评审会'
     return '', ''
+
+
+def empty_daily_template(content: str) -> bool:
+    """Historic forms with only empty rows or prompts. Keep any actual notes."""
+    body = re.sub(r'^\s*#\s+(?:\d{4}-\d{2}-\d{2}\s+)?日会记录[^\n]*', '', content)
+    for line in body.splitlines():
+        line = line.strip(' *_#>\t-')
+        if line and not re.fullmatch(
+            r'(?:(?:\d+\.\s*)?(?:悠仁|野蔷薇|惠|五条悟)\s*[：—]\s*今日(?:调研心得|分析发现|写作进步|评审洞察)'
+            r'|今日总结|今日概况|会议备注|会议摘要|四人团队每日学习总结|团队成员今日分享|待办事项|明日目标'
+            r'|[（(](?:当日无agent笔记记录|待填写|待记录|待补充|等待汇报)[）)]'
+            r'|\|[-| ]+|\| 成员 \| 状态 \| 备注 \||\| [^|]+ \| ⚠️ 无记录 \| \|'
+            r'|(?:(?:日期|时间|参会|地点|团队|补录时间|记录时间|记录生成时间)\**[:：]|记录生成于|四人团队每日学习总结 \| 北京时间|📁 文件已保存至).*'
+            r'|(?:备注|注)：(?:请各成员(?:填写|补充)今日(?:学习心得与发现|心得))?'
+            r'|(?:⚠️|以上内容由|此文件由).*cron.*|📝 请各位在会后补充各自内容。)', line
+        ):
+            return False
+    return True
 
 
 def extract_heading(content: str) -> str:
@@ -886,6 +906,9 @@ def load_records() -> list[dict]:
         kind = detect_kind(file_name)
         original_url, original_label = extract_original_link(content)
         session_type, session_label = classify_session_type(file_name, content, kind)
+        title = build_title(file_name, content)
+        if session_type == 'daily':
+            title = f'日会记录 · {actual_dt:%Y-%m-%d}'
         record = {
             'date': actual_dt.strftime('%Y-%m-%d %H:%M'),
             'folder_name': source_dir,
@@ -893,7 +916,7 @@ def load_records() -> list[dict]:
             'source_path': str(rel),
             'kind': kind,
             'member': member_name(file_name),
-            'title': build_title(file_name, content),
+            'title': title,
             'content': content,
             'excerpt': build_excerpt(file_name, content, source_dir),
             'original_url': original_url,
@@ -1047,8 +1070,130 @@ def domain_records(domain: str, papers: list[dict]) -> list[dict]:
     return [item for item in papers if matches_keywords(item['title'] + '\n' + item['content'], KEYWORDS[domain])]
 
 
-def build_detail_page(title: str, subtitle: str, accent: str, entries: list[dict], cover_image: str | None = None, strategies: list[str] | None = None) -> str:
-    cover_markup = f'        <img class="sidebar-cover" src="{cover_image}" alt="{title} 封面" loading="lazy">\n' if cover_image else ''
+def edit_readings(records: list[dict], edits: dict) -> list[dict]:
+    """Filter before creating ANY paper index. Preserve the source and old entry anchors."""
+    for entry in records:
+        if entry['kind'] != 'paper':
+            continue
+        text = entry['title'] + '\n' + entry['content']
+        entry['lenses'] = [name for name, meta in PROBLEM_LENSES.items() if matches_keywords(text, meta['keywords'])]
+        note = edits.get(entry['source_dir'])
+        if not note:
+            continue
+        if note.get('withdrawn'):
+            entry['withdrawn'] = True
+            continue
+        entry['reading'] = note
+        if note.get('url'):
+            entry['original_url'] = note['url']
+            entry['original_label'] = '原文'
+
+    # Numeric entry links from existing bookmarks refer to positions before curation.
+    papers = [item for item in records if item['kind'] == 'paper']
+    lists = {SOURCE_PAGES['paper']['title']: papers, SOURCE_PAGES['archive']['title']: records}
+    lists['日会记录'] = [row for row in records if row.get('session_type') == 'daily']
+    lists.update({domain: domain_records(domain, papers) for domain in DOMAIN_META})
+    for name, items in lists.items():
+        for n, item in enumerate(items):
+            item.setdefault('positions', {})[name] = n
+    for entry in lists['日会记录']:
+        if empty_daily_template(entry['content']):
+            entry['withdrawn'] = True
+
+    # Old folders can contain notes about several papers. Verify the title or identifier.
+    by_folder = {item['source_dir']: item['reading'] for item in papers if item.get('reading')}
+    for item in records:
+        if item['kind'] != 'member':
+            continue
+        note = by_folder.get(item['source_dir'])
+        if not note:
+            continue
+        identifiers = [note.get('arxiv'), note.get('doi'), note.get('sourceTitle')]
+        if any(value and value.lower() in item['content'].lower() for value in identifiers):
+            item['subject'] = note['headline']
+    return [item for item in records if not item.get('withdrawn')]
+
+
+def published_stars(stars: list[dict], papers: list[dict]) -> list[dict]:
+    """Keep genuine high ratings. A shared folder can contain ratings for unrelated papers."""
+    def key(value):
+        return re.sub(r'[^a-z0-9]', '', value.lower())
+
+    index = {}
+    for paper in papers:
+        note = paper.get('reading', {})
+        for title in (note.get('sourceTitle', ''), paper['title'].split('（')[0]):
+            normalized = key(title)
+            if len(normalized) >= 20:
+                index[normalized] = paper
+    retained = []
+    seen = set()
+    for pos, star in enumerate(stars):
+        if float(star['session_label'].split('★')[0]) < 4:
+            continue
+        title = key(re.sub(r'\s*\([^()]*\)\s*$', '', star['title']))
+        if len(title) < 20:
+            continue
+        candidates = {
+            paper['source_dir']: paper for name, paper in index.items()
+            if title in name or name in title or (len(title) >= 40 and name.startswith(title[:40]))
+        }
+        if len(candidates) != 1:
+            continue
+        paper = next(iter(candidates.values()))
+        if paper['source_dir'] in seen:
+            continue
+        seen.add(paper['source_dir'])
+        star['positions'] = {SOURCE_PAGES['starred']['title']: pos}
+        if paper.get('reading'):
+            star['reading'] = paper['reading']
+        star['original_url'] = paper.get('original_url', '')
+        star['original_label'] = '原文'
+        retained.append(star)
+    return retained
+
+
+def reading_content(entry: dict) -> str:
+    """Expose the notes but omit redundant front matter and private file references."""
+    text = detail_content(entry['content'])
+    # Local import paths cannot be opened in the public reader.
+    text = re.sub(r'(?m)^.*(?:~/Library/|/Users/[^/]+/|/home/[^/]+/).*$', '', text).strip()
+    text = re.sub(r'\s*→\s*目录\s*`records/[^`\n]+`', '', text)
+
+    if entry.get('session_type') == 'daily':
+        text = re.sub(r'(?m)^## 四人团队每日学习总结\s*', '', text)
+        text = re.sub(r'(?m)^---[ \t]*$', '', text)
+        text = re.sub(r'(?m)^### \d+\.\s*', '## ', text)
+        text = text.replace('✅ 完成', '完成')
+
+        def member_link(match):
+            name = match[1]
+            day = entry['date'][:10]
+            if name not in entry.get('members_today', ()):
+                return '当日没有单独发布的笔记。'
+            return f'[查看{name}当天的笔记]({name}.html?search={day})'
+
+        text = re.sub(r'（详见(惠|悠仁|五条悟|野蔷薇)-能力进化\.md）', member_link, text)
+        return text.strip()
+    if not entry.get('reading') or entry['file_name'] == '角色打星汇总':
+        return text
+
+    # Old notes have inconsistent Markdown around field labels. The reviewed citation
+    # above the article replaces those fields, including placeholder IDs and names.
+    lines = []
+    for line in text.splitlines():
+        field = re.sub(r'[*_`]', '', line).lstrip(' -')
+        if re.match(r'^(?:论文标题|论文原题|作者|原文标题|预计发表|arXiv/DOI|DOI/链接|会议/期刊|PDF来源|本地路径)\s*[:：]', field, re.I):
+            continue
+        if re.search(r'\d{4}\.x{3,}', line, re.I):
+            continue
+        lines.append(line)
+    return '\n'.join(lines).strip()
+
+
+
+def build_detail_page(title: str, subtitle: str, accent: str, entries: list[dict], cover_image: str | None = None, strategies: list[str] | None = None, *, latest_paper_date: str = '') -> str:
+    cover_markup = f'            <img class="sidebar-cover" src="{cover_image}" alt="" width="56" height="56">\n' if cover_image else ''
     strategy_markup = ''
     if strategies:
         strategy_parts = []
@@ -1084,17 +1229,22 @@ def build_detail_page(title: str, subtitle: str, accent: str, entries: list[dict
         {
             'date': entry['date'],
             'title': entry['title'],
-            'content': detail_content(entry['content']),
+            'content': reading_content(entry),
+            **({'subject': entry['subject']} if entry.get('subject') else {}),
+            **({'reading': entry['reading']} if entry.get('reading') else {}),
+            **({'lenses': entry['lenses']} if title == SOURCE_PAGES['paper']['title'] and 'lenses' in entry else {}),
+            **({'legacy': entry['positions'][title]} if title in entry.get('positions', {}) else {}),
             'excerpt': entry['excerpt'],
             'file_name': entry['file_name'],
             'source_dir': entry['source_dir'],
             'original_url': entry.get('original_url', ''),
             'original_label': entry.get('original_label', ''),
-            'session_type': entry.get('session_type', ''),
-            'session_label': entry.get('session_label', ''),
+            'session_type': '' if entry.get('kind') == 'paper' else entry.get('session_type', ''),
+            'session_label': '' if entry.get('kind') == 'paper' else entry.get('session_label', ''),
         }
         for entry in entries
     ]
+    payload_json = json.dumps(payload, ensure_ascii=False, indent=2).replace('<', r'\u003c')
     return f'''<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1108,33 +1258,34 @@ def build_detail_page(title: str, subtitle: str, accent: str, entries: list[dict
     <meta property="og:type" content="website">
     <link rel="icon" href="logo.jpg" type="image/jpeg">
     <link rel="stylesheet" href="site.css?v={ASSET_VERSION}">
+    <link rel="stylesheet" href="reading.css?v={ASSET_VERSION}">
     <script src="vendor/marked.min.js"></script>
     <script src="vendor/purify.min.js"></script>
 </head>
 <body class="detail-page" style="--accent:{accent};">
 {render_language_switch()}
-    <div class="nav-overlay" id="navOverlay"></div>
-    <aside class="detail-sidebar" id="sidebar">
+    <div class="nav-overlay" id="navOverlay" aria-hidden="true"></div>
+    <aside class="detail-sidebar" id="sidebar" aria-label="目录">
         <div class="sidebar-brand">
-            <img class="sidebar-brand-mark" src="logo.jpg" alt="研究所 logo">
+            <img class="sidebar-brand-mark" src="logo.jpg" alt="" width="48" height="48">
             <div class="brand-copy">
                 <strong>研究所</strong>
                 <span>无量空处</span>
             </div>
+            <button id="closeMenu" class="menu-toggle" type="button">关闭</button>
         </div>
         <a class="sidebar-back" href="index.html">← 返回总览</a>
-{cover_markup}        <div class="section-kicker">Source Driven</div>
-        <h1 class="sidebar-heading">{title}</h1>
-        <p class="sidebar-summary">{subtitle}</p>
-        <div class="sidebar-metas">
-            <span class="meta-chip" id="latestMeta">最新记录</span>
-            <span class="meta-chip" id="totalMeta">0 条记录</span>
-            <span class="meta-chip" id="currentMeta">当前 1/1</span>
+        <div class="sidebar-identity">
+{cover_markup}            <h1 class="sidebar-heading">{html.escape(title)}</h1>
         </div>
         <div class="search-wrap">
-            <input id="filterInput" class="search-input" type="search" placeholder="筛选日期、标题或关键词">
+            <input id="filterInput" class="search-input" type="search" placeholder="搜日期、标题或关键词" aria-label="搜索记录">
             <div class="filter-tabs" id="filterTabs" aria-label="记录类型筛选"></div>
-            <div class="search-help" id="resultCount">共 0 条</div>
+            <div class="result-summary">
+                <span class="search-help" id="currentMeta" aria-live="polite"></span>
+                <span class="search-help" id="resultCount" hidden></span>
+                <button type="button" id="resetFilters" hidden>清除筛选</button>
+            </div>
         </div>
         <ul class="detail-nav" id="navList"></ul>
     </aside>
@@ -1143,10 +1294,9 @@ def build_detail_page(title: str, subtitle: str, accent: str, entries: list[dict
         <div class="mobile-bar">
             <div class="mobile-bar-copy">
                 <strong>{title}</strong>
-                <span>{subtitle}</span>
             </div>
             <div class="mobile-actions">
-                <button class="menu-toggle" id="menuToggle" type="button">目录</button>
+                <button class="menu-toggle" id="menuToggle" aria-expanded="false" aria-controls="sidebar" type="button">目录</button>
                 <a class="ghost-link" href="index.html">首页</a>
             </div>
         </div>
@@ -1155,12 +1305,12 @@ def build_detail_page(title: str, subtitle: str, accent: str, entries: list[dict
             <div class="reader-tools" id="readerTools" hidden>
                 <div class="reader-tools-head">
                     <span class="section-kicker">段落导航</span>
-                    <span class="reader-tools-count" id="readerToolsCount"></span>
                 </div>
                 <nav class="reader-toc" id="readerToc" aria-label="正文快速定位"></nav>
             </div>
             <div class="article-wrap">
-                <h1 class="article-title" id="articleTitle">载入中...</h1>
+                <h1 class="article-title" id="articleTitle" tabindex="-1"></h1>
+                <div id="paperMeta" data-no-i18n></div>
                 <div class="article-tool-row">
                     <a class="article-tool-link" id="originalLink" href="#" target="_blank" rel="noopener noreferrer" hidden>原文链接</a>
                     <button class="article-tool-link" id="obsidianButton" type="button">复制到 Obsidian</button>
@@ -1172,8 +1322,8 @@ def build_detail_page(title: str, subtitle: str, accent: str, entries: list[dict
     </main>
 
     <script>
-        var pageConfig = {json.dumps({'title': title, 'subtitle': subtitle, 'obsidian': obsidian_config}, ensure_ascii=False)};
-        var entries = {json.dumps(payload, ensure_ascii=False, indent=2)};
+        var pageConfig = {json.dumps({'title': title, 'subtitle': subtitle, 'obsidian': obsidian_config, 'latestPaperDate': latest_paper_date}, ensure_ascii=False)};
+        var entries = {payload_json};
     </script>
     <script src="site-search-utils.js?v={ASSET_VERSION}"></script>
     <script src="site-detail.js?v={ASSET_VERSION}"></script>
@@ -1402,7 +1552,7 @@ def build_gojo_recent_rankings(packages: list[dict], *, days: int = 3, gojo_summ
         return []
 
     latest = max(package['timestamp'] for package in packages)
-    cutoff = latest - timedelta(days=days)
+    cutoff = start_of_window(latest, days)
     ranked = []
 
     for package in packages:
@@ -1426,67 +1576,32 @@ def build_gojo_recent_rankings(packages: list[dict], *, days: int = 3, gojo_summ
     return ranked
 
 
-def package_domain_tags(paper: dict) -> list[str]:
-    tags = []
-    for domain in DOMAIN_META:
-        if domain_records(domain, [paper]):
-            tags.append(domain)
-    return tags
-
-
-def ranking_reason(package: dict, tags: list[str], rating: dict | None) -> str:
-    if rating:
-        tag_text = ' / '.join(tags[:2]) if tags else '前沿'
-        return f'五条老师给到 {format_ten_point_score(rating["score"])}，适合作为 {tag_text} 方向的灵感线索。'
-    if tags:
-        return f'已进入近 3 天资讯池，可先按 {" / ".join(tags[:2])} 方向暂存观察。'
-    return '已进入近 3 天资讯池，等待五条老师补充前沿判断。'
-
-
-def ranking_next_action(rating: dict | None) -> str:
-    if not rating:
-        return '下一步：等待五条老师评定'
-    if rating['score'] >= 4.5:
-        return '下一步：优先精读，提炼可迁移研究问题'
-    if rating['score'] >= 4:
-        return '下一步：加入候选池，观察是否能连接现有课题'
-    return '下一步：暂存归档，保留为背景材料'
-
-
-def render_gojo_ranking_cards(packages: list[dict], *, show_reason: bool = False, row_attributes: bool = False) -> str:
+def render_gojo_ranking_cards(packages: list[dict], *, show_reason: bool = False) -> str:
     if not packages:
-        return '<div class="empty-state">近 3 天还没有可展示的论文研究包。</div>'
+        return '<div class="empty-state">这几天还没收录论文。</div>'
 
     cards = []
     for index, package in enumerate(packages, start=1):
         paper = package['paper']
+        note = paper.get('reading', {})
+        label = note.get('headline', paper['title'])
+        href = home_search_href(paper, paper['title'])
         rating = package.get('gojo_rating')
-        score_label = f"{rating.get('source_label', '综合评分')} {rating.get('display_score', format_ten_point_score(rating['score']))}" if rating else '待五条老师评定'
-        score_stars = score_to_stars(rating['score']) if rating else '未评分'
-        tags = package_domain_tags(paper)
-        next_action = ranking_next_action(rating)
-        reason_markup = f'\n                        <div class="ranking-insight">{html.escape(ranking_reason(package, tags, rating))}</div>' if show_reason else ''
-        tags_markup = ''.join(f'<span class="research-chip">{html.escape(tag)}</span>' for tag in tags[:3])
-        row_attr = f' data-ranking-row data-rank="{index}"' if row_attributes else ''
-        rank_class = f' rank-top rank-{index}' if index <= 3 else ''
-        rank_icons = {1: '金', 2: '银', 3: '铜'}
-        rank_label = f'<span class="ranking-medal" aria-hidden="true">{rank_icons[index]}</span>' if index <= 3 else ''
-        cards.append(f'''                    <article class="research-package-card ranking-card{rank_class}"{row_attr}>
-                        <div class="ranking-head">
-                            <div class="ranking-position">{rank_label}<span>#{index}</span></div>
-                            <div>
-                                <div class="research-package-date">{html.escape(package['date'])}</div>
-                                <div class="ranking-score">{html.escape(score_label)} · {html.escape(score_stars)}</div>
-                            </div>
-                        </div>
-                        <a class="research-package-title" href="papers.html?search={quote(paper['title'])}">{html.escape(paper['title'])}</a>
-                        {reason_markup}
-                        <div class="ranking-action">{html.escape(next_action)}</div>
-                        <div class="research-chip-row">
-                            {tags_markup}
-                            <a class="research-chip link-chip" href="papers.html?search={quote(paper['title'])}">阅读</a>
-                        </div>
-                    </article>''')
+        if rating:
+            score = rating.get('display_score') or format_ten_point_score(rating['score'])
+            source = rating.get('source_label') or '综合评分'
+            score_html = f'<span class="ranking-score" title="{html.escape(source)}">{html.escape(score)}</span>'
+        else:
+            score_html = '<span class="ranking-unrated">未评分</span>'
+        summary = note.get('intro') or paper.get('excerpt')
+        insight = f'\n                            <span class="ranking-insight">{html.escape(summary)}</span>' if show_reason and summary else ''
+        cards.append(f'''                    <a class="research-package-card ranking-card" href="{html.escape(href)}">
+                        <span class="ranking-position">{index:02d}</span>
+                        <span class="ranking-copy">
+                            <span class="research-package-title">{html.escape(label)}</span>
+                            <span class="ranking-meta"><time>{html.escape(package['date'][:10])}</time>{score_html}</span>{insight}
+                        </span>
+                    </a>''')
     return '\n'.join(cards)
 
 
@@ -1497,7 +1612,6 @@ def render_topic_cards(items: list[dict]) -> str:
                         <div class="topic-head">
                             <div>
                                 <div class="topic-name">{item['name']}</div>
-                                <div class="card-meta">{item['desc']}</div>
                             </div>
                             <div class="topic-count">{item['count']}</div>
                         </div>
@@ -1518,109 +1632,53 @@ def render_compact_topic_cards(items: list[dict]) -> str:
     return '\n'.join(cards)
 
 
-def build_domain_track_cards(domain_cards: list[dict]) -> list[dict]:
-    lookup = {item['name']: item for item in domain_cards}
-    hci_count = lookup.get('HCI', {}).get('count', 0)
-    ux_count = lookup.get('UX', {}).get('count', 0)
-    tracks: list[dict] = []
+def start_of_window(latest: datetime, days: int) -> datetime:
+    # Calendar days, inclusive of the collection date, just like site-detail.js.
+    return latest.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
 
-    for name in ('AI', 'NLP', 'CV', 'ML'):
-        item = lookup.get(name)
-        if item:
-            tracks.append(item)
 
-    if hci_count or ux_count:
-        tracks.append({
-            'name': 'UX / HCI',
-            'href': 'papers.html?search=UX%20/%20HCI',
-            'count': max(hci_count, ux_count),
-            'accent': '#88ccff',
-            'desc': '合并人机交互、用户体验、界面理解和设计方法相关材料。',
-        })
-
-    return sorted(tracks, key=lambda item: item['count'], reverse=True)
+def date_window(papers: list[dict], days: int) -> str:
+    if not papers:
+        return ''
+    latest = max(paper['timestamp'] for paper in papers)
+    return f'{start_of_window(latest, days):%Y-%m-%d} – {latest:%Y-%m-%d}'
 
 
 def build_trend_filter_cards(papers: list[dict], *, days: int = 14) -> list[dict]:
     if not papers:
         return []
-
     latest = max(paper['timestamp'] for paper in papers)
-    recent_cutoff = latest - timedelta(days=days)
-    previous_cutoff = latest - timedelta(days=days * 2)
-    recent_papers = [paper for paper in papers if paper['timestamp'] >= recent_cutoff]
-    previous_papers = [paper for paper in papers if previous_cutoff <= paper['timestamp'] < recent_cutoff]
+    recent = start_of_window(latest, days)
+    previous = recent - timedelta(days=days)
+    candidates = []
 
-    candidates: list[dict] = []
-    for name, meta in PROBLEM_LENSES.items():
-        recent_count = sum(1 for paper in recent_papers if matches_keywords(f"{paper['title']}\n{paper['content']}", meta['keywords']))
-        previous_count = sum(1 for paper in previous_papers if matches_keywords(f"{paper['title']}\n{paper['content']}", meta['keywords']))
-        if not recent_count:
-            continue
-        delta = recent_count - previous_count
+    def add(name: str, href: str, matches: list[dict]):
+        count = sum(row['timestamp'] >= recent for row in matches)
+        if not count:
+            return
+        before = sum(previous <= row['timestamp'] < recent for row in matches)
+        connector = '&' if '?' in href else '?'
         candidates.append({
             'name': name,
-            'href': f'papers.html?search={quote(name)}',
-            'count': recent_count,
-            'delta': delta,
-            'accent': meta['accent'],
-            'desc': meta['desc'],
-            'kind': '问题',
-            'score': recent_count * 2 + max(delta, 0),
+            'href': f'{href}{connector}dateRange={days}d',
+            'count': count,
+            'delta': count - before,
         })
 
-    for item in build_domain_track_cards([
-        {
-            'name': name,
-            'href': meta['file'],
-            'count': len(domain_records(name, recent_papers)),
-            'accent': meta['accent'],
-            'desc': meta['desc'],
-        }
-        for name, meta in DOMAIN_META.items()
-    ]):
-        previous_count = 0
-        if item['name'] == 'UX / HCI':
-            previous_count = max(len(domain_records('HCI', previous_papers)), len(domain_records('UX', previous_papers)))
-        else:
-            previous_count = len(domain_records(item['name'], previous_papers))
-        if not item['count']:
-            continue
-        delta = item['count'] - previous_count
-        candidates.append({
-            **item,
-            'delta': delta,
-            'kind': '方向',
-            'score': item['count'] * 2 + max(delta, 0),
-        })
-
-    deduped: dict[str, dict] = {}
-    for item in candidates:
-        current = deduped.get(item['name'])
-        if not current or (item['score'], item['count'], item['delta']) > (current['score'], current['count'], current['delta']):
-            deduped[item['name']] = item
-
-    merged = list(deduped.values())
-    merged.sort(key=lambda item: (item['score'], item['count'], item['delta']), reverse=True)
-    return merged[:8]
+    for name, meta in DOMAIN_META.items():
+        add(name, meta['file'], domain_records(name, papers))
+    for name in PROBLEM_LENSES:
+        add(name, lens_href(name), [paper for paper in papers if name in paper['lenses']])
+    return sorted(candidates, key=lambda row: (row['count'], row['delta']), reverse=True)[:8]
 
 
 def render_trend_filter_cards(items: list[dict]) -> str:
-    if not items:
-        return '<div class="empty-state">暂无可展示的热点趋势。</div>'
-
     cards = []
     for item in items:
-        if item['delta'] > 0:
-            delta_label = f"+{item['delta']}"
-        elif item['delta'] < 0:
-            delta_label = str(item['delta'])
-        else:
-            delta_label = '持平'
-        cards.append(f'''                    <a class="trend-chip" href="{item['href']}" style="--accent:{item['accent']};">
-                        <span class="trend-kind">{html.escape(item['kind'])}</span>
+        delta = f"{item['delta']:+d}" if item['delta'] else '持平'
+        cards.append(f'''                    <a class="trend-chip" href="{html.escape(item['href'])}">
                         <strong>{html.escape(item['name'])}</strong>
-                        <span>近 14 天 {item['count']} · {html.escape(delta_label)}</span>
+                        <span>{item['count']} 篇 <span class="trend-delta">{delta}</span></span>
                     </a>''')
     return '\n'.join(cards)
 
@@ -1635,62 +1693,10 @@ def render_member_cards(items: list[dict]) -> str:
                         <div class="member-role">{item['role']}</div>
                         <div class="member-meta">
                             <span>{item['count']} 条记录</span>
-                            <span>进入</span>
                         </div>
                     </div>
                 </a>''')
     return '\n'.join(html)
-
-
-def render_home_filter_tags(items: list[dict]) -> str:
-    markup = []
-    for item in items:
-        markup.append(f'''                    <a class="quick-filter-chip" href="{item['href']}" style="--accent:{item['accent']};">
-                        <span class="quick-filter-label">{html.escape(item['label'])}</span>
-                        <strong>{item['count']}</strong>
-                    </a>''')
-    return '\n'.join(markup)
-
-
-def render_focus_workbench(gojo_rankings: list[dict], trend_items: list[dict]) -> str:
-    scored_count = sum(1 for item in gojo_rankings if item.get('gojo_score') is not None)
-    top_item = gojo_rankings[0] if gojo_rankings else None
-    top_score = top_item.get('gojo_rating', {}).get('display_score', '待评定') if top_item and top_item.get('gojo_rating') else '-'
-    top_trend = trend_items[0]['name'] if trend_items else '暂无热点'
-    rows = [
-        {
-            'index': '01',
-            'label': '先读榜首',
-            'desc': f'当前最高优先级 {top_score}，先从排行榜第一篇进入。',
-            'value': '精读',
-            'href': 'ranking.html',
-        },
-        {
-            'index': '02',
-            'label': '补齐判断',
-            'desc': f'近 3 天已有 {scored_count} 篇完成评分，其余先留在候选池。',
-            'value': f'{scored_count}/{len(gojo_rankings)}',
-            'href': 'ranking.html',
-        },
-        {
-            'index': '03',
-            'label': '追热点',
-            'desc': f'最近更活跃的线索是 {top_trend}，适合继续往下钻。',
-            'value': '趋势',
-            'href': '#directions',
-        },
-    ]
-    return '\n'.join(
-        f'''                    <a class="focus-workbench-row" href="{row['href']}">
-                        <span class="focus-workbench-index">{row['index']}</span>
-                        <span class="focus-workbench-copy">
-                            <strong>{html.escape(row['label'])}</strong>
-                            <small>{html.escape(row['desc'])}</small>
-                        </span>
-                        <span class="focus-workbench-value">{html.escape(row['value'])}</span>
-                    </a>'''
-        for row in rows
-    )
 
 
 def render_time_search_links() -> str:
@@ -1698,8 +1704,7 @@ def render_time_search_links() -> str:
         ('最新一天', 'archive.html?dateRange=latest-day'),
         ('近 3 天', 'archive.html?dateRange=3d'),
         ('近 7 天', 'archive.html?dateRange=7d'),
-        ('本月', 'archive.html?dateRange=month'),
-        ('全部归档', 'archive.html'),
+        ('收录当月', 'archive.html?dateRange=month'),
     ]
     return '\n'.join(
         f'<a class="time-search-link" href="{href}">{html.escape(label)}</a>'
@@ -1711,40 +1716,44 @@ PROBLEM_LENSES = {
     'Agent': {
         'keywords': ['agent', 'agentic', 'multi-agent', 'tool use', 'workflow', '智能体', '代理', '工具调用'],
         'accent': '#f97316',
-        'desc': '自主规划、工具调用、多 Agent 协作与执行链路。'
+        'desc': '智能体怎么分工、调用工具？'
     },
     'UX / HCI': {
         'keywords': ['hci', 'ux', 'interaction', 'user', 'interface', 'usability', 'experience', '交互', '用户', '体验', '界面'],
         'accent': '#88ccff',
-        'desc': '用户体验、人机协作、界面理解与设计方法。'
+        'desc': '人和 AI 怎么配合更顺手？'
     },
     'Evaluation': {
         'keywords': ['benchmark', 'evaluation', 'dataset', 'metric', '评估', '基准', '数据集', '指标'],
         'accent': '#ffd166',
-        'desc': '基准、指标、可复现性和评测方法。'
+        'desc': '怎么判断模型答得好不好？'
     },
     'Fairness': {
         'keywords': ['fairness', 'bias', 'accountability', 'ethic', 'trust', '公平', '偏见', '问责', '伦理', '信任'],
         'accent': '#27ae60',
-        'desc': '公平性、信任、问责与敏感场景边界。'
+        'desc': '模型的判断对谁不公平？'
     },
     'Multimodal': {
         'keywords': ['multimodal', 'vision-language', 'visual', 'image', 'video', '多模态', '视觉', '图像'],
         'accent': '#cc88ff',
-        'desc': '多模态理解、视觉语言模型与跨模态推理。'
+        'desc': 'AI 怎么读懂图片和视频？'
     },
 }
+
+
+def lens_href(name: str) -> str:
+    return f'papers.html?lens={quote(name, safe="")}'
 
 
 def build_problem_lens_cards(papers: list[dict]) -> list[dict]:
     cards = []
     for name, meta in PROBLEM_LENSES.items():
-        matches = [paper for paper in papers if matches_keywords(f"{paper['title']}\n{paper['content']}", meta['keywords'])]
+        matches = [paper for paper in papers if name in paper['lenses']]
         if not matches:
             continue
         cards.append({
             'name': name,
-            'href': f'papers.html?search={quote(name)}',
+            'href': lens_href(name),
             'count': len(matches),
             'accent': meta['accent'],
             'desc': meta['desc'],
@@ -1753,62 +1762,14 @@ def build_problem_lens_cards(papers: list[dict]) -> list[dict]:
     return cards
 
 
-def home_search_label(item: dict) -> str:
-    if item['kind'] == 'paper':
-        return '论文总结'
-    if item['kind'] == 'member':
-        return f"{item['member']} · 成员进展" if item.get('member') else '成员进展'
-    if item['kind'] == 'upgrade':
-        return item.get('session_label') or '评审会'
-    if item['kind'] == 'discussion':
-        return item.get('session_label') or '周会讨论'
-    return '全部归档'
-
-
 def home_search_href(item: dict, query: str | None = None) -> str:
     base = card_link(item)
+    if item.get('positions') and item.get('reading') and item.get('kind') == 'paper':
+        return f"{base}#entry-{item['positions'][SOURCE_PAGES['paper']['title']]}"
     if not query:
         return base
     connector = '&' if '?' in base else '?'
     return f'{base}{connector}search={quote(query)}'
-
-
-def build_home_search_payload(records: list[dict], starred_entries: list[dict]) -> list[dict]:
-    payload = []
-    seen: set[tuple[str, str, str]] = set()
-
-    for item in starred_entries:
-        title = item['title'].strip()
-        key = ('starred', title.lower(), item['date'])
-        if key in seen:
-            continue
-        seen.add(key)
-        payload.append({
-            'title': title,
-            'date': item['date'],
-            'excerpt': item['excerpt'],
-            'label': '高星论文',
-            'href': home_search_href({'kind': 'other'}, title),
-            'keywords': f"{title} {item['excerpt']} 高星论文 打星 综合星级 角色评分",
-        })
-
-    for item in records:
-        title = item['title'].strip()
-        key = (item['kind'], title.lower(), item['date'])
-        if key in seen:
-            continue
-        seen.add(key)
-        payload.append({
-            'title': title,
-            'date': item['date'],
-            'excerpt': item['excerpt'],
-            'label': home_search_label(item),
-            'href': home_search_href(item, title),
-            'keywords': f"{title} {item['excerpt']} {item['file_name']} {item['source_dir']} {item.get('member') or ''} {item.get('session_label') or ''}",
-        })
-
-    payload.sort(key=lambda item: item['date'], reverse=True)
-    return payload
 
 
 def render_line_chart_card(title: str, subtitle: str, labels: list[str], series: list[dict], wide: bool = False) -> str:
@@ -1929,24 +1890,23 @@ def render_rank_chart_card(title: str, subtitle: str, items: list[dict], note: s
 
     max_value = max((item['value'] for item in items), default=1) or 1
     rows = []
-    for index, item in enumerate(items, start=1):
-        width = max(18, round(item['value'] / max_value * 100))
+    for item in items:
+        width = max(1, round(item['value'] / max_value * 100))
         rows.append(
-            f'''<div class="topic-rank-item">
+            f'''<a class="topic-rank-item" href="{html.escape(item['href'])}">
             <div class="topic-rank-head">
-                <span class="topic-rank-label"><span class="topic-rank-index">{index:02d}</span>{html.escape(item['label'])}</span>
+                <span class="topic-rank-label">{html.escape(item['label'])}</span>
                 <span class="topic-rank-value">{item['value']}</span>
             </div>
             <div class="topic-rank-track"><span class="topic-rank-bar" style="--bar-color:{item['color']}; width:{width}%;"></span></div>
-        </div>'''
+        </a>'''
         )
 
     subtitle_markup = f'\n        <p class="chart-subtitle">{html.escape(subtitle)}</p>' if subtitle else ''
     note_markup = f'<div class="topic-rank-note">{html.escape(note)}</div>' if note else ''
     return f'''<article class="chart-card chart-card--rank">
         <h3 class="chart-title">{html.escape(title)}</h3>{subtitle_markup}
-        <div class="topic-rank-list">{''.join(rows)}</div>
-        {note_markup}
+        <div class="topic-rank-list">{''.join(rows)}</div>{note_markup}
     </article>'''
 
 def build_activity_chart(records: list[dict]) -> str:
@@ -1968,14 +1928,14 @@ def build_activity_chart(records: list[dict]) -> str:
 
 
 def build_topic_chart(domain_cards: list[dict]) -> str:
+    labels = {'AI': '人工智能', 'NLP': '自然语言处理', 'ML': '机器学习', 'UX': '用户体验', 'HCI': '人机交互', 'CV': '计算机视觉'}
     items = [
-        {'label': item['name'], 'value': item['count'], 'color': item['accent']}
+        {'label': f"{item['name']} · {labels[item['name']]}", 'value': item['count'],
+         'color': item['accent'], 'href': item['href']}
         for item in sorted(domain_cards, key=lambda card: card['count'], reverse=True)
         if item['count'] > 0
-    ][:6]
-    leader = items[0] if items else None
-    note = f"当前最活跃方向：{leader['label']} · {leader['value']} 条" if leader else ''
-    return render_rank_chart_card('研究主题分布', '', items, note)
+    ]
+    return render_rank_chart_card('按研究方向找论文', '', items)
 
 
 def build_member_activity_chart(member_cards: list[dict]) -> str:
@@ -1991,8 +1951,8 @@ def build_ranking_page(records: list[dict]) -> str:
     research_packages = build_research_packages(records)
     gojo_summary_ratings = extract_gojo_summary_ratings(records)
     gojo_rankings = build_gojo_recent_rankings(research_packages, days=3, gojo_summary_ratings=gojo_summary_ratings)
-    ranking_markup = render_gojo_ranking_cards(gojo_rankings[:20], show_reason=True, row_attributes=True)
-    latest_date = gojo_rankings[0]['date'] if gojo_rankings else '-'
+    ranking_markup = render_gojo_ranking_cards(gojo_rankings, show_reason=True)
+    ranking_dates = date_window(research_packages, 3)
     scored_count = sum(1 for item in gojo_rankings if item.get('gojo_score') is not None)
 
     return f'''<!DOCTYPE html>
@@ -2001,20 +1961,19 @@ def build_ranking_page(records: list[dict]) -> str:
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>近 3 天论文排行榜 - 研究所</title>
-    <meta name="description" content="近 3 天论文排行榜，默认显示前 10，可切换查看前 20。">
+    <meta name="description" content="最近收录的论文、评分和中文解读。">
     <meta property="og:title" content="近 3 天论文排行榜 - 研究所">
-    <meta property="og:description" content="近 3 天论文排行榜，默认显示前 10，可切换查看前 20。">
+    <meta property="og:description" content="最近收录的论文、评分和中文解读。">
     <meta property="og:image" content="logo.jpg">
     <meta property="og:type" content="website">
     <link rel="icon" href="logo.jpg" type="image/jpeg">
     <link rel="stylesheet" href="site.css?v={ASSET_VERSION}">
 </head>
 <body class="home-page ranking-page">
-{render_language_switch()}
     <div class="home-shell">
         <header class="topbar ranking-topbar">
             <a class="brand" href="index.html">
-                <img class="brand-mark" src="logo.jpg" alt="研究所 logo">
+                <img class="brand-mark" src="logo.jpg" alt="" width="48" height="48">
                 <div class="brand-copy">
                     <strong>研究所</strong>
                     <span>无量空处</span>
@@ -2022,27 +1981,22 @@ def build_ranking_page(records: list[dict]) -> str:
             </a>
             <div class="topbar-links">
                 <a class="pill-link" href="index.html">返回首页</a>
-                <a class="pill-link" href="papers.html">论文资讯</a>
+                <a class="pill-link" href="papers.html">全部论文</a>
                 <a class="pill-link" href="starred.html">高星论文</a>
             </div>
-        </header>
+{render_language_switch()}        </header>
 
         <main class="ranking-board" style="--accent:#88ccff;">
             <div class="ranking-board-head">
                 <div>
                     <div class="section-kicker">Gojo Ranking</div>
                     <h1>近 3 天论文排行榜</h1>
+                    <p>{ranking_dates}</p>
                 </div>
                 <div class="ranking-board-stats" aria-label="排行榜统计">
-                    <span><strong>{len(gojo_rankings)}</strong>候选</span>
+                    <span><strong>{len(gojo_rankings)}</strong>收录论文</span>
                     <span><strong>{scored_count}</strong>已评分</span>
-                    <span><strong>{html.escape(latest_date)}</strong>最新</span>
                 </div>
-            </div>
-
-            <div class="ranking-board-toolbar" role="group" aria-label="排行榜显示数量">
-                <button class="ranking-size-button is-active" type="button" data-ranking-size="10">前 10</button>
-                <button class="ranking-size-button" type="button" data-ranking-size="20">前 20</button>
             </div>
 
             <div class="research-package-list ranking-board-list">
@@ -2050,100 +2004,31 @@ def build_ranking_page(records: list[dict]) -> str:
             </div>
         </main>
     </div>
-    <script>
-        (function () {{
-            var buttons = Array.prototype.slice.call(document.querySelectorAll('[data-ranking-size]'));
-            var rows = Array.prototype.slice.call(document.querySelectorAll('[data-ranking-row]'));
-            function show(size) {{
-                rows.forEach(function (row) {{
-                    row.hidden = Number(row.dataset.rank || 0) > size;
-                }});
-                buttons.forEach(function (button) {{
-                    button.classList.toggle('is-active', Number(button.dataset.rankingSize) === size);
-                }});
-            }}
-            buttons.forEach(function (button) {{
-                button.addEventListener('click', function () {{
-                    show(Number(button.dataset.rankingSize));
-                }});
-            }});
-            show(10);
-        }})();
-    </script>
     <script src="site-i18n.js?v={ASSET_VERSION}"></script>
 </body>
 </html>
 '''
 
 
-def build_index(records: list[dict], papers: list[dict], source_cards: list[dict], domain_cards: list[dict], member_cards: list[dict], starred_entries: list[dict]) -> str:
+def build_index(records: list[dict], papers: list[dict], domain_cards: list[dict], member_cards: list[dict], starred_entries: list[dict]) -> str:
     research_packages = build_research_packages(records)
     gojo_summary_ratings = extract_gojo_summary_ratings(records)
     gojo_rankings = build_gojo_recent_rankings(research_packages, days=3, gojo_summary_ratings=gojo_summary_ratings)
     gojo_ranking_markup = render_gojo_ranking_cards(gojo_rankings[:5])
     problem_lenses = build_problem_lens_cards(papers)
     problem_lens_markup = render_compact_topic_cards(problem_lenses[:6])
-    domain_tracks = build_domain_track_cards(domain_cards)
-    domain_topic_markup = render_compact_topic_cards(domain_tracks)
     trend_items = build_trend_filter_cards(papers, days=14)
     trend_filter_markup = render_trend_filter_cards(trend_items)
-    focus_workbench_markup = render_focus_workbench(gojo_rankings, trend_items)
-    time_search_markup = render_time_search_links()
-    paper_card = next((item for item in source_cards if item['name'] == '论文总结'), None)
-    archive_card = next((item for item in source_cards if item['name'] == '全部记录'), None)
-    archive_link = archive_card['href'] if archive_card else 'archive.html'
-    paper_count = paper_card['count'] if paper_card else len(papers)
-    member_count = sum(1 for item in records if item['kind'] == 'member')
-    topic_count = len(domain_cards)
-    package_count = len(research_packages)
-    activity_chart_markup = build_activity_chart(records)
     topic_chart_markup = build_topic_chart(domain_cards)
-    quick_filters = [
-        {
-            'label': '周会讨论',
-            'href': 'archive.html?filter=weekly',
-            'count': sum(1 for item in records if item.get('session_type') == 'weekly'),
-            'accent': '#9b59b6',
-        },
-        {
-            'label': '每日评审',
-            'href': 'archive.html?filter=review',
-            'count': sum(1 for item in records if item.get('session_type') == 'review'),
-            'accent': '#27ae60',
-        },
-    ]
-    search_payload = build_home_search_payload(records, starred_entries)
-
+    time_search_markup = render_time_search_links()
+    member_count = sum(1 for item in records if item['kind'] == 'member')
     focus_cards = [
-        {
-            'name': '论文资讯',
-            'href': 'papers.html',
-            'count': paper_count,
-            'accent': '#ff8c42',
-            'desc': '先快速扫最近收集了什么。'
-        },
-        {
-            'name': '精选论文',
-            'href': '#recent',
-            'count': len(starred_entries),
-            'accent': '#88ccff',
-            'desc': '看五条榜单和高星库，决定先读哪篇。'
-        },
-        {
-            'name': '研究方向雷达',
-            'href': '#directions',
-            'count': len(domain_tracks),
-            'accent': '#f59e0b',
-            'desc': '把主题、问题和热点合在一起找方向。'
-        },
-        {
-            'name': '成员判断',
-            'href': '#members',
-            'count': member_count,
-            'accent': '#9b59b6',
-            'desc': '只在需要追溯判断来源时进入。'
-        },
+        {'name': '全部论文', 'href': 'papers.html', 'count': len(papers), 'accent': '#ff8c42'},
+        {'name': '高星论文', 'href': 'starred.html', 'count': len(starred_entries), 'accent': '#88ccff'},
+        {'name': '研究方向', 'href': '#directions', 'count': len(domain_cards), 'accent': '#f59e0b'},
+        {'name': '成员进展', 'href': '#members', 'count': member_count, 'accent': '#9b59b6'},
     ]
+    meeting_link = '            <a href="meetings.html">日会记录</a>' if any(item.get('session_type') == 'daily' for item in records) else ''
 
     return f'''<!DOCTYPE html>
 <html lang="zh-CN">
@@ -2151,70 +2036,63 @@ def build_index(records: list[dict], papers: list[dict], source_cards: list[dict
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>研究所</title>
-    <meta name="description" content="围绕论文追踪、主题沉淀与成员进化持续更新的学术协作主页。">
+    <meta name="description" content="人工智能、交互和设计研究的中文解读与原文。">
     <meta property="og:title" content="研究所">
-    <meta property="og:description" content="围绕论文追踪、主题沉淀与成员进化持续更新的学术协作主页。">
+    <meta property="og:description" content="人工智能、交互和设计研究的中文解读与原文。">
     <meta property="og:image" content="logo.jpg">
     <meta property="og:type" content="website">
     <link rel="icon" href="logo.jpg" type="image/jpeg">
     <link rel="stylesheet" href="site.css?v={ASSET_VERSION}">
 </head>
 <body class="home-page">
-{render_language_switch()}
     <div class="home-shell">
         <header class="topbar">
             <div class="brand">
-                <img class="brand-mark" src="logo.jpg" alt="研究所 logo">
+                <img class="brand-mark" src="logo.jpg" alt="" width="48" height="48">
                 <div class="brand-copy">
                     <strong>研究所</strong>
                     <span>无量空处</span>
                 </div>
             </div>
-            <form class="topbar-search" id="homeSearchForm" role="search">
+            <form class="topbar-search" id="homeSearchForm" role="search" action="archive.html" method="get">
                 <div class="topbar-search-shell">
-                    <input id="homeSearchInput" class="topbar-search-input" type="search" placeholder="搜索论文、成员、主题或讨论关键词" aria-label="首页搜索">
+                    <input id="homeSearchInput" name="search" class="topbar-search-input" type="search" placeholder="搜论文、作者或关键词" aria-label="首页搜索">
                     <button class="topbar-search-button" type="submit" aria-label="提交搜索">
                         <img class="topbar-search-icon" src="search-icon.svg" alt="" aria-hidden="true">
                     </button>
                 </div>
             </form>
             <div class="topbar-links">
-                <a class="pill-link" href="#recent">最新更新</a>
-                <a class="pill-link" href="#directions">研究方向</a>
-                <a class="pill-link" href="{SOURCE_PAGES['starred']['file']}">高星论文</a>
-                <a class="pill-link" href="#members">成员进展</a>
-                <a class="pill-link" href="archive.html">全部归档</a>
+                <a class="pill-link" href="#recent">榜单</a>
+                <a class="pill-link" href="#directions">方向</a>
+                <a class="pill-link" href="{SOURCE_PAGES['starred']['file']}">高星</a>
+                <a class="pill-link" href="#members">成员</a>
+                <a class="pill-link" href="archive.html">归档</a>
             </div>
-        </header>
+{render_language_switch()}        </header>
 
         <section class="hero">
             <div class="hero-panel" style="--accent:#ff6b35;">
                 <div class="section-kicker">Research Dashboard</div>
                 <div class="hero-copy">
                     <h1>研究所</h1>
-                    <p>本主页以追踪前沿论文、沉淀研究主题、记录成员能力进化为核心，构建一个持续更新的学术协作场。我们希望把阅读、总结、讨论与写作连接成清晰可浏览的知识流，让每一次学习都能被积累、被连接、被推进。</p>
+                    <p>这里收录了人工智能、交互和设计领域的论文。每篇先讲研究发现，再看作者怎么做、结论有哪些局限。</p>
                 </div>
                 <div class="hero-actions">
-                    <a class="action-link primary" href="#recent">查看论文排行榜</a>
-                    <a class="action-link secondary" href="{SOURCE_PAGES['starred']['file']}">进入高星论文</a>
-                </div>
-                <div class="hero-tags">
-                    <span class="hero-tag">研究包 {package_count}</span>
-                    <span class="hero-tag">成员记录 {member_count}</span>
-                    <span class="hero-tag">研究主题 {topic_count}</span>
+                    <a class="action-link primary" href="ranking.html">查看论文排行榜</a>
+                    <a class="action-link secondary" href="{SOURCE_PAGES['starred']['file']}">高星论文</a>
                 </div>
             </div>
 
             <div class="hero-side">
                 <div class="hero-panel status-card" style="--accent:#88ccff;">
                     <div class="section-kicker">Snapshot</div>
-                    <h2 class="section-title">当前学术概览</h2>
-                    <p class="panel-subtitle">数据来自源目录实时扫描，按时间倒序组织。首页优先展示更适合学术浏览的内容层级。</p>
+                    <h2 class="section-title">收录概览</h2>
                     <div class="status-grid">
                         <div class="status-item"><div class="status-value">{len(records)}</div><div class="kpi-label">总记录</div></div>
-                        <div class="status-item"><div class="status-value">{package_count}</div><div class="kpi-label">研究包</div></div>
+                        <div class="status-item"><div class="status-value">{len(papers)}</div><div class="kpi-label">论文</div></div>
                         <div class="status-item"><div class="status-value">{member_count}</div><div class="kpi-label">成员记录</div></div>
-                        <div class="status-item"><div class="status-value">{records[0]['date'] if records else '-'}</div><div class="kpi-label">最新时间</div></div>
+                        <div class="status-item"><div class="status-value">{records[0]['date'][:10] if records else '-'}</div><div class="kpi-label">最近收录</div></div>
                     </div>
                 </div>
             </div>
@@ -2223,12 +2101,11 @@ def build_index(records: list[dict], papers: list[dict], source_cards: list[dict
         <section class="section-grid" style="margin-top:22px;">
             <div class="section-panel focus-panel" style="--accent:#ff8c42;">
                 <div class="section-kicker">Quick Access</div>
-                <h2 class="section-title">核心学术入口</h2>
-                <p class="panel-subtitle">按你的实际使用路径组织：先看资讯，再找灵感，最后沉淀成可追踪的研究方向。</p>
+                <h2 class="section-title">快速入口</h2>
                 <div class="topic-grid focus-link-list">
 {render_topic_cards(focus_cards)}
                 </div>
-                <a class="focus-archive-link" href="{archive_link}">查看全部 {len(records)} 条归档</a>
+                <a class="focus-archive-link" href="archive.html">查看全部 {len(records)} 条归档</a>
                 <div class="time-search">
                     <div class="section-kicker">Time Search</div>
                     <h3 class="time-search-title">按时间回溯</h3>
@@ -2236,21 +2113,14 @@ def build_index(records: list[dict], papers: list[dict], source_cards: list[dict
 {time_search_markup}
                     </div>
                 </div>
-                <div class="focus-workbench">
-                    <div class="section-kicker">Today Desk</div>
-                    <h3 class="focus-workbench-title">今日研究工作台</h3>
-                    <div class="focus-workbench-list">
-{focus_workbench_markup}
-                    </div>
-                </div>
             </div>
             <div class="section-panel ranking-panel" id="recent" style="--accent:#88ccff;">
                 <div class="section-kicker">Gojo Ranking</div>
                 <div class="section-title-row">
                     <h2 class="section-title">近 3 天论文排行榜</h2>
-                    <a class="section-more-link" href="ranking.html">More</a>
+                    <a class="section-more-link" href="ranking.html">完整榜单</a>
                 </div>
-                <p class="panel-subtitle">只显示前五篇。评分决定优先级，未评分论文排在后面等待判断。</p>
+                <p class="panel-subtitle">{date_window(research_packages, 3)}</p>
                 <div class="research-package-list">
 {gojo_ranking_markup}
                 </div>
@@ -2260,8 +2130,7 @@ def build_index(records: list[dict], papers: list[dict], source_cards: list[dict
         <section class="section-panel direction-radar" id="directions" style="margin-top:22px; --accent:#f59e0b;">
             <div class="section-kicker">Research Radar</div>
             <h2 class="section-title">研究方向雷达</h2>
-            <div class="section-kicker" style="margin-top:18px;">Trend Filters</div>
-            <h3 class="direction-group-title">热点筛选</h3>
+            <p class="panel-subtitle"><span>近 14 天收录</span> · {date_window(papers, 14)} · <span>增减与前 14 天相比</span></p>
             <div class="trend-filter-strip">
 {trend_filter_markup}
             </div>
@@ -2271,17 +2140,9 @@ def build_index(records: list[dict], papers: list[dict], source_cards: list[dict
                 </div>
                 <div class="direction-groups">
                     <div class="direction-group">
-                        <div class="section-kicker">Idea Lenses</div>
-                        <h3 class="direction-group-title">按问题找灵感</h3>
+                        <h3 class="direction-group-title">按问题找论文</h3>
                         <div class="direction-card-list">
 {problem_lens_markup}
-                        </div>
-                    </div>
-                    <div class="direction-group">
-                        <div class="section-kicker">Topic Tracks</div>
-                        <h3 class="direction-group-title">按主题找积累</h3>
-                        <div class="direction-card-list">
-{domain_topic_markup}
                         </div>
                     </div>
                 </div>
@@ -2296,12 +2157,13 @@ def build_index(records: list[dict], papers: list[dict], source_cards: list[dict
             </div>
         </section>
 
-        <p class="footer-note">首页已收敛为学术视图。周会、升级迭代等内容仍保留在 <a href="archive.html">全部归档</a> 中。</p>
+        <footer class="footer-note">
+            <a href="discussion.html">周会讨论</a>
+{meeting_link}
+            <a href="upgrades.html">升级迭代</a>
+            <a href="archive.html">全部归档</a>
+        </footer>
     </div>
-    <script>
-        var homeSearchIndex = {json.dumps(search_payload, ensure_ascii=False, indent=2)};
-    </script>
-    <script src="site-search-utils.js?v={ASSET_VERSION}"></script>
     <script src="site-index.js?v={ASSET_VERSION}"></script>
     <script src="site-i18n.js?v={ASSET_VERSION}"></script>
 </body>
@@ -2317,30 +2179,36 @@ def write_text(path: Path, content: str) -> None:
 def main() -> None:
     global SOURCE_ROOT, PROJECT_ROOT, APP_CONFIG
     SOURCE_ROOT, PROJECT_ROOT, APP_CONFIG = resolve_paths()
-    records = load_records()
+    raw = load_records()
+    # Standalone imports may not have an editorial catalog yet.
+    catalog = SCRIPT_DIR / 'readings.json'
+    edits = json.loads(catalog.read_text(encoding='utf-8')) if catalog.is_file() else {}
+    records = edit_readings(raw, edits)
     papers = [item for item in records if item['kind'] == 'paper']
     starred_entries = build_starred_entries(records)
+    if edits:
+        starred_entries = published_stars(starred_entries, papers)
     upgrades = [item for item in records if item['kind'] == 'upgrade']
     discussions = [item for item in records if item['kind'] == 'discussion']
 
+    meetings = [item for item in records if item.get('session_type') == 'daily']
+    for meeting in meetings:
+        meeting['members_today'] = {row['member'] for row in records if row.get('member') and row['date'][:10] == meeting['date'][:10]}
+    if any(row.get('session_type') == 'daily' for row in raw):
+        write_text(PROJECT_ROOT / 'meetings.html', build_detail_page('日会记录', '每日学习与讨论记录', '#88ccff', meetings))
+
     if CHECK_QUALITY:
-        reports = check_all_papers(records, SOURCE_ROOT)
+        reports = check_all_papers(raw, SOURCE_ROOT)
         print_quality_report(reports)
         save_quality_json(reports, PROJECT_ROOT / 'quality-report.json')
         print(f'质量报告已保存至: {PROJECT_ROOT / "quality-report.json"}')
 
-    source_cards = [
-        {'name': SOURCE_PAGES['archive']['title'], 'href': SOURCE_PAGES['archive']['file'], 'count': len(records), 'accent': SOURCE_PAGES['archive']['accent'], 'desc': SOURCE_PAGES['archive']['desc']},
-        {'name': SOURCE_PAGES['paper']['title'], 'href': SOURCE_PAGES['paper']['file'], 'count': len(papers), 'accent': SOURCE_PAGES['paper']['accent'], 'desc': SOURCE_PAGES['paper']['desc']},
-        {'name': SOURCE_PAGES['upgrade']['title'], 'href': SOURCE_PAGES['upgrade']['file'], 'count': len(upgrades), 'accent': SOURCE_PAGES['upgrade']['accent'], 'desc': SOURCE_PAGES['upgrade']['desc']},
-        {'name': SOURCE_PAGES['discussion']['title'], 'href': SOURCE_PAGES['discussion']['file'], 'count': len(discussions), 'accent': SOURCE_PAGES['discussion']['accent'], 'desc': SOURCE_PAGES['discussion']['desc']},
-    ]
-
+    latest_paper_date = max((paper['date'] for paper in papers), default='')
     domain_cards = []
     for domain, meta in DOMAIN_META.items():
         items = domain_records(domain, papers)
         domain_cards.append({'name': domain, 'href': meta['file'], 'count': len(items), 'accent': meta['accent'], 'desc': meta['desc']})
-        write_text(PROJECT_ROOT / meta['file'], build_detail_page(domain, f"{meta['desc']} 共 {len(items)} 条。", meta['accent'], items))
+        write_text(PROJECT_ROOT / meta['file'], build_detail_page(domain, f"{meta['desc']} 共 {len(items)} 条。", meta['accent'], items, latest_paper_date=latest_paper_date))
 
     strategies = collect_strategies(records)
 
@@ -2356,7 +2224,7 @@ def main() -> None:
     write_text(PROJECT_ROOT / SOURCE_PAGES['starred']['file'], build_detail_page(SOURCE_PAGES['starred']['title'], f"{SOURCE_PAGES['starred']['desc']} 当前共 {len(starred_entries)} 篇。", SOURCE_PAGES['starred']['accent'], starred_entries))
     write_text(PROJECT_ROOT / SOURCE_PAGES['upgrade']['file'], build_detail_page(SOURCE_PAGES['upgrade']['title'], f"{SOURCE_PAGES['upgrade']['desc']} 共 {len(upgrades)} 条。", SOURCE_PAGES['upgrade']['accent'], upgrades))
     write_text(PROJECT_ROOT / SOURCE_PAGES['discussion']['file'], build_detail_page(SOURCE_PAGES['discussion']['title'], f"{SOURCE_PAGES['discussion']['desc']} 共 {len(discussions)} 条。", SOURCE_PAGES['discussion']['accent'], discussions))
-    write_text(PROJECT_ROOT / 'index.html', build_index(records, papers, source_cards, domain_cards, member_cards, starred_entries))
+    write_text(PROJECT_ROOT / 'index.html', build_index(records, papers, domain_cards, member_cards, starred_entries))
     write_text(PROJECT_ROOT / 'ranking.html', build_ranking_page(records))
     print(f'Generated {len(records)} records from {SOURCE_ROOT}')
 
