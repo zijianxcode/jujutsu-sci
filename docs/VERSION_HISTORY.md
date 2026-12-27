@@ -2,6 +2,16 @@
 
 本文档记录 `jujutsu-sci` 的版本定位、更新说明和发包归档位置。
 
+## v2.2.0 · 论文导读、内容精简与检索体验
+
+2026-12-27 发布。阅读页先给出问题和结论，保留完整出处与可展开的研究笔记。首页、榜单和归档统一检索规则，手机目录支持查看和清除筛选条件。完整日期只匹配当天收录的内容。
+
+本次核查 536 条论文记录，保留 442 篇，其中 26 篇进入高星列表。另撤下 28 条空白日会模板。发布时共有 1,591 条记录。
+
+- [更新说明与验收范围](../releases/v2.2.0.md)
+- [下载完整静态站点](https://github.com/zijianxcode/jujutsu-sci/releases/download/v2.2.0/jujutsu-sci-v2.2.0.zip)
+- [学院站点提交](https://github.com/zijianxcode/jujutsu-sci/commit/2af72f0c62056ab43b5ff96959cc3e44d8fcb4f4) · [主站镜像提交](https://github.com/zijianxcode/personal-homepage/commit/d268e56984586817d931fa9f89f16c3bdd1b6ab7)
+
 ## v2.1.0 — Agent 能力升级：引用溯源、结构审查与方法论沉淀
 
 对应文件：
@@ -217,6 +227,7 @@ v1.0.0 是从 GitHub 源同步后整理出的第一个可归档静态站点版�
 | v1.0.0 | `releases/packages/jujutsu-sci-v1.0.0.zip` | `0bd49d37b3bcad92b2f3a469dc3bbe8fdc71c1c33eef75e5cf3bc7de69397955` |
 | v2.0.0 | `releases/packages/jujutsu-sci-v2.0.0.zip` | `b4988431f573f3cdcdc1e3e444eefc5ba7b8c1b921cc1106fffba23f33cbc1e7` |
 | v2.1.0 | `releases/packages/jujutsu-sci-v2.1.0.zip` | `78ebd5fd06d75c7ef5771535ab4c79814f9e346ac3f63608d7a4a9ccc0700d78` |
+| v2.2.0 | `releases/packages/jujutsu-sci-v2.2.0.zip` | `e367fb1866c34c91b77a6500bcbc2084d24a1251614c8777d56eba6bd5506f04` |
 
 ---
 

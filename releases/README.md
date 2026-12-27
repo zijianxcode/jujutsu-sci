@@ -16,8 +16,13 @@
 | v1.0.0 | `packages/jujutsu-sci-v1.0.0.zip` | 4.1 MB | `0bd49d37b3bcad92b2f3a469dc3bbe8fdc71c1c33eef75e5cf3bc7de69397955` | GitHub 源同步与自动任务基线版本。 |
 | v2.0.0 | `packages/jujutsu-sci-v2.0.0.zip` | 7.2 MB | `b4988431f573f3cdcdc1e3e444eefc5ba7b8c1b921cc1106fffba23f33cbc1e7` | Hermes 迁移与 IA 2.0 发布版本。 |
 | v2.1.0 | `packages/jujutsu-sci-v2.1.0.zip` | 7.5 MB | `78ebd5fd06d75c7ef5771535ab4c79814f9e346ac3f63608d7a4a9ccc0700d78` | Agent 能力升级：引用溯源、结构审查、方法论沉淀。 |
+| v2.2.0 | [`packages/jujutsu-sci-v2.2.0.zip`](packages/jujutsu-sci-v2.2.0.zip) | 19.4 MiB | `e367fb1866c34c91b77a6500bcbc2084d24a1251614c8777d56eba6bd5506f04` | 442 篇中文导读，统一目录、榜单和筛选。[更新说明](v2.2.0.md) |
 
 ## 更新摘要
+
+### v2.2.0
+
+保留 442 篇论文、26 篇高星论文，修复筛选数字、日会日期跳转和手机目录。解压后打开 `index.html` 即可阅读。包内含更新说明和逐文件校验清单。生成器和测试可从 [v2.2.0 源码](https://github.com/zijianxcode/jujutsu-sci/tree/v2.2.0) 获取。
 
 ### v2.1.0
 
