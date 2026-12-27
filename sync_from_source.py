@@ -69,7 +69,7 @@ SOURCE_ROOT: Path = Path()
 PROJECT_ROOT: Path = Path()
 APP_CONFIG: dict = {}
 CHECK_QUALITY: bool = False
-ASSET_VERSION = '20261227e'
+ASSET_VERSION = '20261227f'
 IGNORED_SOURCE_PARTS = {'html', 'legacy-html', 'attachments', 'inbox', '__pycache__'}
 
 MEMBER_META = {
