@@ -59,8 +59,51 @@ class ReadingTests(unittest.TestCase):
                         key = row['source_dir']
                         self.assertNotIn(key, self.removed)
                         if key in self.kept:
-                            self.assertEqual(row['reading'], self.kept[key])
+                            self.assertEqual(row['reading'], {k: v for k, v in self.kept[key].items() if k != 'corrections'})
                             self.assertEqual(row['original_url'], row['reading']['url'])
+
+    def test_starred_papers_have_the_same_notes_and_separate_rating_links(self):
+        papers = {p['original_url']: p for p in entries('papers.html')}
+        members = {name: entries(name + '.html') for name in site.MEMBER_META}
+        stars = entries('starred.html')
+        self.assertTrue(stars)
+        for star in stars:
+            with self.subTest(url=star['original_url']):
+                paper = papers[star['original_url']]
+                for field in ('reading', 'content', 'source_dir', 'file_name', 'date'):
+                    self.assertEqual(star[field], paper[field])
+                self.assertTrue(star['content'].strip())
+                self.assertNotIn('## 角色打星', star['content'])
+                self.assertTrue(star['ratings'])
+                for rating in star['ratings']:
+                    member = members[rating['role']][rating['index']]
+                    self.assertEqual(member['date'], rating['date'])
+                    self.assertGreater(rating['score'], 0)
+
+    def test_reviewed_examples(self):
+        papers = {row['reading'].get('doi') or row['reading'].get('arxiv'): row
+                  for row in entries('papers.html') if row.get('reading')}
+        case = papers['2610.35696']['reading']
+        self.assertIn('反思', case['headline'])
+        self.assertIn('134', case['intro'])
+        self.assertNotIn('晚上十点', ''.join(case['body']))
+        lak = papers['10.1145/3785022.3785131']
+        self.assertIn('936', lak['reading']['intro'])
+        self.assertNotIn('2011-2026', lak['content'])
+        self.assertTrue(lak['date'].startswith('2026-04-27'))
+
+    def test_collection_order_preserves_previously_assigned_links(self):
+        from datetime import datetime
+        records = [
+            dict(kind='paper', source_dir='x', title='AI', content='AI',
+                 timestamp=datetime(2026, 5, 16), collected_at=datetime(2026, 4, 27, 17)),
+            dict(kind='paper', source_dir='y', title='AI', content='AI',
+                 timestamp=datetime(2026, 5, 1), collected_at=datetime(2026, 5, 1, 9)),
+        ]
+        ordered = site.edit_readings(records, {})
+        self.assertEqual([row['date'] for row in ordered], ['2026-05-01 09:00', '2026-04-27 17:00'])
+        for page in ('论文总结', '全部记录', 'AI'):
+            self.assertEqual([row['positions'][page] for row in ordered], [1, 0])
 
     def test_withdrawal_does_not_change_other_bookmarks_or_remove_members(self):
         records = [

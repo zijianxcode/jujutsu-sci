@@ -69,7 +69,7 @@ SOURCE_ROOT: Path = Path()
 PROJECT_ROOT: Path = Path()
 APP_CONFIG: dict = {}
 CHECK_QUALITY: bool = False
-ASSET_VERSION = '20261227f'
+ASSET_VERSION = '20261227g'
 IGNORED_SOURCE_PARTS = {'html', 'legacy-html', 'attachments', 'inbox', '__pycache__'}
 
 MEMBER_META = {
@@ -838,9 +838,15 @@ def build_starred_markdown(title: str, arxiv_id: str, ratings: list[dict], avera
 
 def build_starred_entries(records: list[dict]) -> list[dict]:
     candidates: list[dict] = []
+    member_counts = {}
     for record in records:
         if record['kind'] == 'member' and record.get('member'):
-            candidates.extend(extract_star_candidates_from_member(record))
+            member = record['member']
+            index = member_counts.get(member, 0)
+            member_counts[member] = index + 1
+            for candidate in extract_star_candidates_from_member(record):
+                candidate['index'] = index
+                candidates.append(candidate)
 
     grouped: dict[str, dict] = {}
     for item in candidates:
@@ -872,6 +878,7 @@ def build_starred_entries(records: list[dict]) -> list[dict]:
             'date': latest['date'],
             'folder_name': latest['source_dir'],
             'file_name': '角色打星汇总',
+            'ratings': [{k: item[k] for k in ('role', 'score', 'date', 'index')} for item in ratings],
             'source_path': latest['source_file'],
             'kind': 'other',
             'member': None,
@@ -911,6 +918,7 @@ def load_records() -> list[dict]:
             title = f'日会记录 · {actual_dt:%Y-%m-%d}'
         record = {
             'date': actual_dt.strftime('%Y-%m-%d %H:%M'),
+            **({'collected_at': dt} if kind == 'paper' else {}),
             'folder_name': source_dir,
             'file_name': file_name,
             'source_path': str(rel),
@@ -1083,7 +1091,9 @@ def edit_readings(records: list[dict], edits: dict) -> list[dict]:
         if note.get('withdrawn'):
             entry['withdrawn'] = True
             continue
-        entry['reading'] = note
+        # Keep the source unchanged for classification and historical link numbering.
+        entry['corrections'] = note.get('corrections', {})
+        entry['reading'] = {k: v for k, v in note.items() if k != 'corrections'}
         if note.get('url'):
             entry['original_url'] = note['url']
             entry['original_label'] = '原文'
@@ -1096,6 +1106,15 @@ def edit_readings(records: list[dict], edits: dict) -> list[dict]:
     for name, items in lists.items():
         for n, item in enumerate(items):
             item.setdefault('positions', {})[name] = n
+
+    # Publication dates and verification comments used to determine paper order.
+    # Reserve those legacy links first. Use the collection slot for public dates.
+    if any('collected_at' in item for item in papers):
+        for paper in papers:
+            if 'collected_at' in paper:
+                paper['timestamp'] = paper['collected_at']
+                paper['date'] = paper['timestamp'].strftime('%Y-%m-%d %H:%M')
+        records = sorted(records, key=lambda item: item['timestamp'], reverse=True)
     for entry in lists['日会记录']:
         if empty_daily_template(entry['content']):
             entry['withdrawn'] = True
@@ -1145,8 +1164,10 @@ def published_stars(stars: list[dict], papers: list[dict]) -> list[dict]:
             continue
         seen.add(paper['source_dir'])
         star['positions'] = {SOURCE_PAGES['starred']['title']: pos}
-        if paper.get('reading'):
-            star['reading'] = paper['reading']
+        # The ranking owns the order and rating. The paper owns the entire article.
+        for field in ('content', 'reading', 'corrections', 'file_name', 'source_dir', 'date', 'title'):
+            if field in paper:
+                star[field] = paper[field]
         star['original_url'] = paper.get('original_url', '')
         star['original_label'] = '原文'
         retained.append(star)
@@ -1177,6 +1198,11 @@ def reading_content(entry: dict) -> str:
         return text.strip()
     if not entry.get('reading') or entry['file_name'] == '角色打星汇总':
         return text
+
+    # Apply reviewed errata to the public copy, including its Markdown export.
+    text = text.translate(str.maketrans('「」『』', '“”‘’'))
+    for before, after in entry.get('corrections', {}).items():
+        text = text.replace(before, after)
 
     # Old notes have inconsistent Markdown around field labels. The reviewed citation
     # above the article replaces those fields, including placeholder IDs and names.
@@ -1230,6 +1256,7 @@ def build_detail_page(title: str, subtitle: str, accent: str, entries: list[dict
             'date': entry['date'],
             'title': entry['title'],
             'content': reading_content(entry),
+            **({'ratings': entry['ratings']} if entry.get('ratings') and entry['file_name'] != '角色打星汇总' else {}),
             **({'subject': entry['subject']} if entry.get('subject') else {}),
             **({'reading': entry['reading']} if entry.get('reading') else {}),
             **({'lenses': entry['lenses']} if title == SOURCE_PAGES['paper']['title'] and 'lenses' in entry else {}),
