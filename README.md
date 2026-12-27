@@ -121,6 +121,6 @@ python3 organize_source.py --apply
 
 **v2.2.0** · 2026 年 12 月 27 日。共收录 442 篇论文、26 篇高星论文和 1,591 条各类记录。高星论文属于全部论文的一部分。
 
-[在线阅读](https://bananabox.plus/academy/) · [更新说明](releases/v2.2.0.md) · [版本包与校验值](releases/README.md) · [GitHub Release](https://github.com/zijianxcode/jujutsu-sci/releases/tag/v2.2.0)
+[在线阅读](https://bananabox.plus/academy/) · [线上 Hotfix 说明](releases/v2.2.0-hotfix.md) · [原版更新说明](releases/v2.2.0.md) · [版本包与校验值](releases/README.md) · [GitHub Release](https://github.com/zijianxcode/jujutsu-sci/releases/tag/v2.2.0)
 
 `readings.json` 保存已整理的中文导读、文献信息和撤下依据。生成时先按原始顺序分配编号，再移出撤下的记录，避免旧链接指向同批次的其他文章。新增记录仍需核对原文和中文解读。
